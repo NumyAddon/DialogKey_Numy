@@ -19,9 +19,22 @@ local defaultPopupBlacklist = { -- If a popup dialog contains one of these strin
     CONFIRM_LEAVE_RESTRICTED_CHALLENGE_MODE = true,
     WARN_LEAVE_RESTRICTED_CHALLENGE_MODE = true,
     SHARD_TRANSFER_IMMINENT_EVENT = true, SHARD_TRANSFER_IMMEDIATE = true, -- Forever's shard refresh popup
+    VOTE_ABANDON_INSTANCE_WAIT = true, -- should wait until VOTE_ABANDON_INSTANCE_VOTE
 }
 
 local FrameType = ns.API.Enum.FrameType
+local KeybindAction = ns.KeybindAction;
+local DialogKeyConfig = ns.DialogKeyConfig;
+
+--- @type table<DialogKeyAPI.Enum.FrameType, DialogKeyKeybindAction>
+local ACTION_BY_FRAME_TYPE = {
+    [FrameType.Popup] = KeybindAction.OtherPopups,
+    [FrameType.Quest] = KeybindAction.Quests,
+    [FrameType.Gossip] = KeybindAction.Gossip,
+    [FrameType.PlayerChoice] = KeybindAction.PlayerChoice,
+    [FrameType.CraftingOrder] = KeybindAction.CraftingOrders,
+    [FrameType.AuctionHouse] = KeybindAction.PostAuctions,
+};
 
 local function callFrameMethod(frame, method, ...)
     local functionRef = frame[method] or GetFrameMetatable().__index[method] or nop;
@@ -61,7 +74,7 @@ function DialogKey:OnInitialize()
     DialogKeyNumyDB = DialogKeyNumyDB or {}
     --- @type DialogKeyDB
     self.db = DialogKeyNumyDB
-    ns:InitDB(self)
+    DialogKeyConfig:Init(self.db);
 
     self:InitGlowFrame()
 
@@ -78,8 +91,6 @@ function DialogKey:OnInitialize()
     GossipFrame.GreetingPanel.ScrollBox:RegisterCallback("OnReleasedFrame", self.OnGossipFrameReleased, self)
     GossipFrame.GreetingPanel.ScrollBox:RegisterCallback(ScrollBoxListMixin.Event.OnDataProviderReassigned, self.OnGossipDataProviderChange, self)
 
-    ns:RegisterOptions()
-
     _G.SLASH_DIALOGKEY1 = '/dialogkey'
     _G.SLASH_DIALOGKEY2 = '/dkey'
     _G.SLASH_DIALOGKEY3 = '/dk'
@@ -90,7 +101,7 @@ function DialogKey:OnInitialize()
         elseif func == 'remove' then
             self:RemoveFrame(args)
         else
-            ns:OpenConfig()
+            ns.Config:OpenSettings();
         end
     end
 end
@@ -169,7 +180,7 @@ function DialogKey:InitMainProxyFrame()
 end
 
 function DialogKey:OnPlayerChoiceShow()
-    if not self.db.handlePlayerChoice and not self.db.numKeysForPlayerChoice then return end
+    if not self:IsActionAllowed(KeybindAction.PlayerChoice) and not self.db.numKeysForPlayerChoice then return; end
     local frame = PlayerChoiceFrame;
     if not frame or not frame:IsVisible() then return end
 
@@ -314,9 +325,9 @@ function DialogKey:OnGossipFrameReleased(frame)
     end
 end
 
---- @return Button[]|nil
-function DialogKey:GetValidPopupButtons()
-    local buttons = {}
+--- @param keybindIDs DialogKeyKeybindIDs? # nil to accept popups that any keybind may click
+--- @return Button|nil
+function DialogKey:GetFirstValidPopupButton(keybindIDs)
     local popupFrames = {}
     if StaticPopup_ForEachShownDialog then
         StaticPopup_ForEachShownDialog(function(popup) if not popup.special then table.insert(popupFrames, popup) end end)
@@ -330,21 +341,22 @@ function DialogKey:GetValidPopupButtons()
     end
     table.sort(popupFrames, function(a, b) return a:GetTop() > b:GetTop() end)
     for _, popupFrame in ipairs(popupFrames) do
-        local button = self:GetPopupButton(popupFrame)
+        local button = self:GetPopupButton(popupFrame, keybindIDs);
         if button then
-            table.insert(buttons, button)
+            return button;
         end
     end
-
-    return next(buttons) and buttons or nil
 end
 
 --- @param popupFrame StaticPopupTemplate # One of the StaticPopup1-4 frames
---- @return Frame|nil|false # The button to click, nil if no button should be clicked, false if the text is empty and should be checked again later
-function DialogKey:GetPopupButton(popupFrame)
+--- @param keybindIDs DialogKeyKeybindIDs? # nil to accept popups that any keybind may click
+--- @return Button|nil|false # The button to click, nil if no button should be clicked, false if the text is empty and should be checked again later
+function DialogKey:GetPopupButton(popupFrame, keybindIDs)
     local fontString = popupFrame.GetTextFontString and popupFrame:GetTextFontString() or popupFrame.text ---@diagnostic disable-line: undefined-field
     local text = fontString and fontString:GetText()
     local which = popupFrame.which ---@diagnostic disable-line: undefined-field
+
+    if defaultPopupBlacklist[which] then return; end
 
     local button1 = popupFrame.button1 or popupFrame:GetButton1() ---@diagnostic disable-line: undefined-field
     local button2 = popupFrame.button2 or popupFrame:GetButton2() ---@diagnostic disable-line: undefined-field
@@ -353,13 +365,6 @@ function DialogKey:GetPopupButton(popupFrame)
     -- False is returned in that case, so we know to keep checking OnUpdate
     if not text or text == " " or text == "" then return false end
 
-    if self.db.dontAcceptInvite and which == 'PARTY_INVITE' then return end
-    if self.db.dontClickSummons and which == 'CONFIRM_SUMMON' then return end
-    if self.db.dontClickDuels and which == 'DUEL_REQUESTED' then return end
-    if self.db.dontAcceptInstanceLocks and which == 'INSTANCE_LOCK' then return end
-    if self.db.dontAcceptAbandonVote and which == 'VOTE_ABANDON_INSTANCE_VOTE' or which == 'VOTE_ABANDON_INSTANCE_WAIT' then return end
-    if self.db.dontAcceptVoteKick and which == 'VOTE_BOOT_PLAYER' then return end
-
     -- If resurrect dialog has three buttons, and the option is enabled, use the middle one instead of the first one (soulstone, etc.)
     -- Located before resurrect/release checks/returns so it happens even if you have releases/revives disabled
     -- Also, Check if Button2 is visible instead of Button3 since Recap is always 3; 2 is hidden if you can't soulstone rez
@@ -367,20 +372,42 @@ function DialogKey:GetPopupButton(popupFrame)
     -- the ordering here means that a revive will be taken before a battle rez before a release.
     -- if revives are disabled but soulstone battlerezzes *aren't*, nothing will happen if both are available!
     local canRelease = button1:GetText() == DEATH_RELEASE
-    if self.db.useSoulstoneRez and canRelease and button2:IsVisible() then
+    if canRelease and button2:IsVisible() and self:IsActionAllowed(KeybindAction.UseSoulstoneRez, keybindIDs) then
         return button2
     end
 
-    if self.db.dontClickRevives and (text == RECOVER_CORPSE or which == 'RESURRECT_NO_SICKNESS' or which == 'RESURRECT_NO_TIMER') then return end
-    if self.db.dontClickReleases and canRelease then return end
-
-    -- Ignore blacklisted popup dialogs
-    if defaultPopupBlacklist[which] or self.db.dialogBlacklist[which] then return end
+    -- The custom popup list overrides the popup types below; when several entries match, all of them must allow the keybind
     local lowerCaseText = text:lower()
-    for blacklistText, _ in pairs(self.db.dialogBlacklist) do
+    local matchesCustomPopup = false;
+    for customText, selection in pairs(self.db.customPopups) do
         -- Prepend non-alphabetical characters with '%' to escape them
-        blacklistText = blacklistText:gsub("%W", "%%%0"):gsub("%%%%s", ".+")
-        if lowerCaseText:find(blacklistText:lower()) then return end
+        local pattern = customText:gsub("%W", "%%%0"):gsub("%%%%s", ".+");
+        if which == customText or lowerCaseText:find(pattern:lower()) then
+            if not self:IsSelectionAllowed(selection, keybindIDs) then return; end
+            matchesCustomPopup = true;
+        end
+    end
+
+    if not matchesCustomPopup then
+        local action = KeybindAction.OtherPopups;
+        if canRelease then
+            action = KeybindAction.ReleaseSpirit;
+        elseif text == RECOVER_CORPSE or which == 'RESURRECT_NO_SICKNESS' or which == 'RESURRECT_NO_TIMER' then
+            action = KeybindAction.AcceptRevive;
+        elseif which == 'PARTY_INVITE' then
+            action = KeybindAction.AcceptInvite;
+        elseif which == 'CONFIRM_SUMMON' then
+            action = KeybindAction.AcceptSummon;
+        elseif which == 'DUEL_REQUESTED' then
+            action = KeybindAction.AcceptDuel;
+        elseif which == 'INSTANCE_LOCK' then
+            action = KeybindAction.AcceptInstanceLock;
+        elseif which == 'VOTE_ABANDON_INSTANCE_VOTE' then
+            action = KeybindAction.AcceptAbandonVote;
+        elseif which == 'VOTE_BOOT_PLAYER' then
+            action = KeybindAction.AcceptVoteKick;
+        end
+        if not self:IsActionAllowed(action, keybindIDs) then return; end
     end
 
     return button1:IsVisible() and button1 or nil
@@ -393,19 +420,27 @@ function DialogKey:GuardDisabled(frame)
     return frame:IsEnabled() and frame:IsMouseClickEnabled();
 end
 
+--- @param keybindIDs DialogKeyKeybindIDs? # nil to accept frames that any keybind may click
 --- @return Button|nil
-function DialogKey:GetFirstVisibleCustomFrame()
-    for _, frameName in ipairs(ns.orderedCustomFrames) do
-        local frame = self:GetFrameByName(frameName)
-        if frame and frame:IsVisible() and frame:IsObjectType('Button') and self:GuardDisabled(frame) then ---@diagnostic disable-line: param-type-mismatch
-            return frame ---@diagnostic disable-line: return-type-mismatch
+function DialogKey:GetFirstVisibleCustomFrame(keybindIDs)
+    for _, frameName in ipairs(DialogKeyConfig.orderedCustomFrames) do
+        local frame = self:GetFrameByName(frameName);
+        local selection = self.db.customFrameKeybinds[frameName];
+        if
+            frame and frame:IsVisible()
+            and frame:IsObjectType('Button')
+            and self:GuardDisabled(frame)
+            and (not selection or self:IsSelectionAllowed(selection, keybindIDs)) -- frames without a selection use all keybinds
+        then
+            return frame;
         end
     end
 end
 
+--- @param keybindIDs DialogKeyKeybindIDs? # nil to accept frames that any keybind may click
 --- @return Button|nil
-function DialogKey:GetFirstVisibleCraftingOrderFrame()
-    if not self.db.handleCraftingOrders then return; end
+function DialogKey:GetFirstVisibleCraftingOrderFrame(keybindIDs)
+    if not self:IsActionAllowed(KeybindAction.CraftingOrders, keybindIDs) then return; end
     local frames = {
         "ProfessionsFrame.OrdersPage.OrderView.OrderInfo.StartOrderButton",
         "ProfessionsFrame.OrdersPage.OrderView.CreateButton",
@@ -451,34 +486,27 @@ function DialogKey:GetFirstVisibleAddonFrame(frameType)
 end
 
 --- @param frameType DialogKeyAPI.Enum.FrameType
-function DialogKey:IsFrameTypeEnabled(frameType)
-    --- @type table<DialogKeyAPI.Enum.FrameType, boolean>
-    local frameTypeSettingMap = {
-        [FrameType.Popup] = true,
-        [FrameType.CraftingOrder] = self.db.handleCraftingOrders,
-        [FrameType.CustomFrame] = true,
-        [FrameType.AuctionHouse] = self.db.postAuctions,
-        [FrameType.PlayerChoice] = self.db.handlePlayerChoice,
-        [FrameType.SpecFrame] = self.db.handleSpecFrame,
-        [FrameType.Quest] = true,
-        [FrameType.Gossip] = true,
-    }
+--- @param keybindIDs DialogKeyKeybindIDs
+function DialogKey:IsFrameTypeEnabled(frameType, keybindIDs)
+    if frameType == FrameType.SpecFrame then return self.db.handleSpecFrame; end
+    local action = ACTION_BY_FRAME_TYPE[frameType];
 
-    return frameTypeSettingMap[frameType]
+    return not action or self:IsActionAllowed(action, keybindIDs);
 end
 
 --- @param hasAddonFrame boolean
-function DialogKey:ShouldIgnoreInput(hasAddonFrame)
+--- @param isModifiedKeybind boolean? # the key matched a keybind that includes the held modifiers
+function DialogKey:ShouldIgnoreInput(hasAddonFrame, isModifiedKeybind)
     if InCombatLockdown() then return true end
 
-    if self.db.ignoreWithModifier and (IsShiftKeyDown() or IsControlKeyDown() or IsAltKeyDown()) then return true end
+    if self.db.ignoreWithModifier and not isModifiedKeybind and (IsShiftKeyDown() or IsControlKeyDown() or IsAltKeyDown()) then return true; end
     -- Ignore input while typing, unless at the Send Mail confirmation while typing into it!
     local focus = GetCurrentKeyBoardFocus()
-    if focus and not (self:GetValidPopupButtons() and (focus:GetName() == "SendMailNameEditBox" or focus:GetName() == "SendMailSubjectEditBox")) then return true end
+    if focus and not (self:GetFirstValidPopupButton() and (focus:GetName() == "SendMailNameEditBox" or focus:GetName() == "SendMailSubjectEditBox")) then return true end
 
     -- Ignore input if there's nothing for DialogKey to click
     if
-        not GossipFrame:IsVisible() and not QuestFrame:IsVisible() and not self:GetValidPopupButtons()
+        not GossipFrame:IsVisible() and not QuestFrame:IsVisible() and not self:GetFirstValidPopupButton()
         and (not AuctionHouseFrame or not AuctionHouseFrame:IsVisible())
         and not self:GetFirstVisibleCraftingOrderFrame()
         and not self:GetFirstVisibleCustomFrame()
@@ -535,6 +563,7 @@ end
 --- @param keys string[]
 function DialogKey:SetOverrideBindings(owner, targetName, keys)
     if InCombatLockdown() then return end
+    self:ClearOverrideBindings(owner);
     self.activeOverrideBindings[owner] = {}
     for _, key in pairs(keys) do
         self.activeOverrideBindings[owner][key] = owner;
@@ -556,158 +585,210 @@ function DialogKey:SetClickbuttonBinding(frame, key)
 end
 
 --- @param key string
+--- @return DialogKeyKeybindIDs?
+function DialogKey:GetKeybindIDs(key)
+    local keybindIDs;
+    for _, keybind in ipairs(self.db.keybinds) do
+        if keybind.key == key then
+            keybindIDs = keybindIDs or {};
+            keybindIDs[keybind.id] = true;
+        end
+    end
+
+    return keybindIDs;
+end
+
+--- @param selection DialogKeyKeybindSelection?
+--- @param keybindIDs DialogKeyKeybindIDs? # nil checks whether any keybind is selected
+function DialogKey:IsSelectionAllowed(selection, keybindIDs)
+    if not selection then return false; end
+    if selection.all then return true; end
+    if not keybindIDs then return next(selection) ~= nil; end
+    for keybindID in pairs(keybindIDs) do
+        if selection[keybindID] then return true; end
+    end
+
+    return false;
+end
+
+--- @param action DialogKeyKeybindAction
+--- @param keybindIDs DialogKeyKeybindIDs? # nil checks whether any keybind is selected
+function DialogKey:IsActionAllowed(action, keybindIDs)
+    return self:IsSelectionAllowed(self.db.keybindActions[action], keybindIDs);
+end
+
+--- @param key string
 function DialogKey:HandleKey(key)
     if not InCombatLockdown() then self.frame:SetPropagateKeyboardInput(true) end
-    local doAction = (key == self.db.keys[1] or key == self.db.keys[2])
-    local keynum = tonumber(key)
-    if doAction then
-        keynum = 1
-    elseif key == "0" or (key == "NUMPAD0" and self.db.treatNumpadAsNumbers) then
-        keynum = 10
+    local keyChord = CreateKeyChordStringUsingMetaKeyState(key);
+    -- a keybind with exactly the held modifiers wins; otherwise a keybind without modifiers also works while modifiers are held
+    local keybindIDs = keyChord ~= key and self:GetKeybindIDs(keyChord) or nil;
+    local isModifiedKeybind = keybindIDs ~= nil;
+    keybindIDs = keybindIDs or self:GetKeybindIDs(key);
+    local numberKey = tonumber(key);
+    if key == "0" or (key == "NUMPAD0" and self.db.treatNumpadAsNumbers) then
+        numberKey = 10;
     elseif key:match("^NUMPAD") and self.db.treatNumpadAsNumbers then
-        keynum = tonumber((key:gsub("NUMPAD", "")))
+        numberKey = tonumber((key:gsub("NUMPAD", "")));
     end
-    if not doAction and not keynum then return end
+    if not keybindIDs and not numberKey then return; end
+    -- ensure modified keys are ignored if there's already an explicit (non-DK) binding for them
+    if keyChord ~= key and not isModifiedKeybind and GetBindingAction(keyChord, true) ~= "" then return; end
+
+    --- @param action DialogKeyKeybindAction
+    local function allows(action)
+        return keybindIDs and self:IsActionAllowed(action, keybindIDs) or false;
+    end
 
     --- @type table<DialogKeyAPI.Enum.FrameType, Button>
     local addonFrames = {}
     local hasAddonFrame = false
-    if doAction then
+    if keybindIDs then
         for frameType, _ in pairs(self.addonFrameRegistry) do
-            if self:IsFrameTypeEnabled(frameType) then
+            if self:IsFrameTypeEnabled(frameType, keybindIDs) then
                 hasAddonFrame = true
                 addonFrames[frameType] = self:GetFirstVisibleAddonFrame(frameType)
             end
         end
     end
 
-    if self:ShouldIgnoreInput(hasAddonFrame) then return end
-    -- DialogKey pressed, interact with popups, accepts..
-    if doAction then
+    if self:ShouldIgnoreInput(hasAddonFrame, isModifiedKeybind) then return; end
+
+    if keybindIDs then
         -- Popups
-        local popupButtons = self:GetValidPopupButtons()
-        if addonFrames[FrameType.Popup] then popupButtons = { addonFrames[FrameType.Popup] } end
-        if popupButtons then
-            -- todo: set a binding for each popup button?
-            self:SetClickbuttonBinding(popupButtons[1], key)
-            return
+        local popupButton = addonFrames[FrameType.Popup] or self:GetFirstValidPopupButton(keybindIDs);
+        if popupButton then
+            self:SetClickbuttonBinding(popupButton, keyChord);
+            return;
         end
 
         -- Crafting Orders
-        local craftingOrderFrame = addonFrames[FrameType.CraftingOrder] or self:GetFirstVisibleCraftingOrderFrame()
+        local craftingOrderFrame = addonFrames[FrameType.CraftingOrder] or self:GetFirstVisibleCraftingOrderFrame(keybindIDs);
         if craftingOrderFrame then
-            self:SetClickbuttonBinding(craftingOrderFrame, key)
-            return
+            self:SetClickbuttonBinding(craftingOrderFrame, keyChord);
+            return;
         end
 
         -- Custom Frames
-        local customFrame = addonFrames[FrameType.CustomFrame] or self:GetFirstVisibleCustomFrame()
+        local customFrame = addonFrames[FrameType.CustomFrame] or self:GetFirstVisibleCustomFrame(keybindIDs);
         if customFrame then
-            self:SetClickbuttonBinding(customFrame, key)
-            return
+            self:SetClickbuttonBinding(customFrame, keyChord);
+            return;
         end
 
         -- Auction House
-        if self.db.postAuctions and (addonFrames[FrameType.AuctionHouse] or AuctionHouseFrame and AuctionHouseFrame:IsVisible()) then
-            local button = addonFrames[FrameType.Popup]
+        if addonFrames[FrameType.AuctionHouse] or (allows(KeybindAction.PostAuctions) and AuctionHouseFrame and AuctionHouseFrame:IsVisible()) then
+            local button = addonFrames[FrameType.AuctionHouse]
                 or (AuctionHouseFrame.displayMode == AuctionHouseFrameDisplayMode.CommoditiesSell and AuctionHouseFrame.CommoditiesSellFrame.PostButton)
                 or (AuctionHouseFrame.displayMode == AuctionHouseFrameDisplayMode.ItemSell and AuctionHouseFrame.ItemSellFrame.PostButton)
             if button then
-                self:SetClickbuttonBinding(button, key)
-                return
+                self:SetClickbuttonBinding(button, keyChord);
+                return;
             end
         end
 
-        if addonFrames[FrameType.Quest] then
-            self:SetClickbuttonBinding(addonFrames[FrameType.Quest], key)
-            return
-        end
-        if QuestFrameProgressPanel:IsVisible() then -- Complete Quest
-            if not QuestFrameCompleteButton:IsEnabled() and self.db.ignoreDisabledButtons then
-                -- click "Cencel" button when "Complete" is disabled on progress panel
-                self:SetClickbuttonBinding(QuestFrameGoodbyeButton, key)
-            else
-                self:SetClickbuttonBinding(QuestFrameCompleteButton, key)
+        -- Quest progress/completion
+        if allows(KeybindAction.Quests) then
+            local questButton;
+            if addonFrames[FrameType.Quest] then
+                questButton = addonFrames[FrameType.Quest];
+            elseif QuestFrameProgressPanel:IsVisible() then -- Complete Quest
+                if not QuestFrameCompleteButton:IsEnabled() and self.db.ignoreDisabledButtons then
+                    -- click "Cencel" button when "Complete" is disabled on progress panel
+                    questButton = QuestFrameGoodbyeButton;
+                else
+                    questButton = QuestFrameCompleteButton;
+                end
+            elseif QuestFrameDetailPanel:IsVisible() then -- Accept Quest
+                questButton = QuestFrameAcceptButton;
             end
-            return
-        elseif QuestFrameDetailPanel:IsVisible() then -- Accept Quest
-            self:SetClickbuttonBinding(QuestFrameAcceptButton, key)
-            return
-        elseif QuestFrameRewardPanel:IsVisible() then -- Take Quest Reward - using manual API
-            self.frame:SetPropagateKeyboardInput(false)
-            if self.itemChoice == -1 and GetNumQuestChoices() > 1 then
-                QuestChooseRewardError()
-            else
-                self:Glow(QuestFrameCompleteQuestButton)
-                GetQuestReward(self.itemChoice)
+            if questButton then
+                self:SetClickbuttonBinding(questButton, keyChord);
+                return;
+            elseif QuestFrameRewardPanel:IsVisible() then -- Take Quest Reward - using manual API
+                self.frame:SetPropagateKeyboardInput(false);
+                if self.itemChoice == -1 and GetNumQuestChoices() > 1 then
+                    QuestChooseRewardError();
+                else
+                    self:Glow(QuestFrameCompleteQuestButton);
+                    GetQuestReward(self.itemChoice);
+                end
+                return;
             end
-            return
         end
     end
 
     -- Player Choice
+    local doPlayerChoice = allows(KeybindAction.PlayerChoice);
     if
         addonFrames[FrameType.PlayerChoice] or
-        (((self.db.handlePlayerChoice and doAction) or (self.db.numKeysForPlayerChoice and not doAction)) and next(self.playerChoiceButtons))
+        ((doPlayerChoice or (self.db.numKeysForPlayerChoice and numberKey)) and next(self.playerChoiceButtons))
     then
-        local button = addonFrames[FrameType.PlayerChoice] or self.playerChoiceButtons[keynum]
+        local button = addonFrames[FrameType.PlayerChoice] or self.playerChoiceButtons[doPlayerChoice and 1 or numberKey];
         if button and (not self.db.ignoreDisabledButtons or button:IsEnabled()) then
-            self:SetClickbuttonBinding(button, key)
-            return
+            self:SetClickbuttonBinding(button, keyChord);
+            return;
         end
     end
 
     -- Spec Frame
-    if addonFrames[FrameType.SpecFrame] or (self.db.handleSpecFrame and next(self.specButtons)) then
-        local button = addonFrames[FrameType.SpecFrame] or self.specButtons[keynum]
+    if addonFrames[FrameType.SpecFrame] or (self.db.handleSpecFrame and numberKey and next(self.specButtons)) then
+        local button = addonFrames[FrameType.SpecFrame] or self.specButtons[numberKey];
         if button then
             -- blocks keybind for currently selected spec index
             if not button:IsVisible() then button = self.dummyButton end
-            self:SetClickbuttonBinding(button, key)
-            return
+            self:SetClickbuttonBinding(button, keyChord);
+            return;
         end
     end
 
+    -- a keybind acts as "1" on the gossip options
+    local doGossip = allows(KeybindAction.Gossip);
+    local impliedNumberKey = doGossip and 1 or numberKey;
+
     -- GossipFrame
-    if addonFrames[FrameType.Gossip] or ((doAction or self.db.numKeysForGossip) and GossipFrame.GreetingPanel:IsVisible()) then
+    if addonFrames[FrameType.Gossip] or ((doGossip or self.db.numKeysForGossip) and GossipFrame.GreetingPanel:IsVisible()) then
         if addonFrames[FrameType.Gossip] then
-            self:SetClickbuttonBinding(addonFrames[FrameType.Gossip], key)
-            return
+            self:SetClickbuttonBinding(addonFrames[FrameType.Gossip], keyChord);
+            return;
         end
-        while keynum and keynum > 0 and keynum <= #self.frames do
-            local choice = self.frames[keynum] and self.frames[keynum].GetElementData and self.frames[keynum].GetElementData()
+        while impliedNumberKey and impliedNumberKey > 0 and impliedNumberKey <= #self.frames do
+            local choice = self.frames[impliedNumberKey] and self.frames[impliedNumberKey].GetElementData and self.frames[impliedNumberKey].GetElementData()
             -- Skip grey quest (active but not completed) when pressing DialogKey
-            if doAction and choice and choice.info and choice.info.questID and choice.activeQuestButton and not choice.info.isComplete and self.db.ignoreDisabledButtons then
-                keynum = keynum + 1
+            if doGossip and choice and choice.info and choice.info.questID and choice.activeQuestButton and not choice.info.isComplete and self.db.ignoreDisabledButtons then
+                impliedNumberKey = impliedNumberKey + 1
             else
-                self:SetClickbuttonBinding(self.frames[keynum], key)
-                return
+                self:SetClickbuttonBinding(self.frames[impliedNumberKey], keyChord);
+                return;
             end
         end
     end
 
     -- QuestFrame
-    if (doAction or self.db.numKeysForGossip) and QuestFrameGreetingPanel:IsVisible() and self.frame then
-        while keynum and keynum > 0 and keynum <= #self.frames do
-            local _, is_complete = GetActiveTitle(keynum)
-            if doAction and not is_complete and self.frames[keynum].isActive == 1 and self.db.ignoreDisabledButtons then
-                keynum = keynum + 1
-                if keynum > #self.frames then
-                    doAction = false
-                    keynum = 1
+    if (doGossip or self.db.numKeysForGossip) and QuestFrameGreetingPanel:IsVisible() and self.frame then
+        while impliedNumberKey and impliedNumberKey > 0 and impliedNumberKey <= #self.frames do
+            local _, is_complete = GetActiveTitle(impliedNumberKey)
+            if doGossip and not is_complete and self.frames[impliedNumberKey].isActive == 1 and self.db.ignoreDisabledButtons then
+                impliedNumberKey = impliedNumberKey + 1
+                if impliedNumberKey > #self.frames then
+                    doGossip = false;
+                    impliedNumberKey = 1
                 end
             else
-                self:SetClickbuttonBinding(self.frames[keynum], key)
-                return
+                self:SetClickbuttonBinding(self.frames[impliedNumberKey], keyChord);
+                return;
             end
         end
     end
 
     -- QuestReward Frame (select item)
-    if self.db.numKeysForQuestRewards and keynum and keynum <= GetNumQuestChoices() and QuestFrameRewardPanel:IsVisible() then
-        self.itemChoice = keynum
-        self:SetClickbuttonBinding(GetClickFrame("QuestInfoRewardsFrameQuestInfoItem" .. key), key)
-        return
+    if self.db.numKeysForQuestRewards and numberKey and numberKey <= GetNumQuestChoices() and QuestFrameRewardPanel:IsVisible() then
+        local itemFrame = GetClickFrame("QuestInfoRewardsFrameQuestInfoItem" .. numberKey);
+        if itemFrame then
+            self.itemChoice = numberKey;
+            self:SetClickbuttonBinding(itemFrame, keyChord);
+            return;
+        end
     end
 end
 
@@ -841,7 +922,7 @@ function DialogKey:AddFrame(frameName)
         self:Glow(frame, 0.25, true)
         return
     end
-    ns:AddToWatchlist(frameName)
+    DialogKeyConfig:AddToWatchlist(frameName);
     self:Glow(frame, 0.25, true)
     self:print("Added frame:", frameName, ". Remove it again with /dialogkey remove; or in the options UI.")
 end
@@ -865,7 +946,7 @@ function DialogKey:RemoveFrame(frameName)
         return
     end
 
-    ns:RemoveFromWatchlist(frameName)
+    DialogKeyConfig:RemoveFromWatchlist(frameName);
     self:Glow(frame, 0.25, true)
     self:print("Removed frame:", frameName)
 end

@@ -26,5 +26,6 @@
 
 embeds.xml
 api.lua
-options.lua
+config.xml
+config.lua
 main.lua
