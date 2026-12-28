@@ -262,6 +262,7 @@ If you have trouble finding the name, try "/fstack", pressing ALT until the fram
                         tooltip = "Find: show a short glow effect around the frame to make it easier to find",
                         isEnabled = function()
                             local frameName = getFrameName();
+
                             return frameName ~= nil and ns.Core:GetFrameByName(frameName) ~= nil;
                         end,
                     },
@@ -374,6 +375,7 @@ function DialogKeyConfig:RemoveFromWatchlist(frameName)
     local db = self.db;
     local index = db.customFrames[frameName];
     if not index then return; end
+
     tremove(self.orderedCustomFrames, index);
     db.customFrames[frameName] = nil;
     db.customFrameKeybinds[frameName] = nil;
@@ -387,6 +389,7 @@ end
 function DialogKeyConfig:AddToWatchlist(frameName)
     local db = self.db;
     if db.customFrames[frameName] then return; end
+
     -- new frames go to the top, so they're clicked first and are in view right after adding them
     tinsert(self.orderedCustomFrames, 1, frameName);
     for i, name in ipairs(self.orderedCustomFrames) do
@@ -415,6 +418,7 @@ end
 function DialogKeyConfig:AddCustomPopup(text)
     local db = self.db;
     if text == "" or db.customPopups[text] then return; end
+
     db.customPopups[text] = {};
     self:Refresh();
 end
